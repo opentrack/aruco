@@ -36,19 +36,26 @@ or implied, of Rafael Muñoz Salinas.
 #endif
 #include <valarray>
 #include "arucofidmarkers.h"
+#include "contours.hpp"
 #include "subpixelcorner.h"
 using namespace std;
 using namespace cv;
 
 namespace aruco
 {
+
+struct MarkerDetector::Buffers
+{
+    ContourFinder contourFinder;
+};
+
 /************************************
  *
  *
  *
  *
  ************************************/
-MarkerDetector::MarkerDetector()
+MarkerDetector::MarkerDetector() : _buffers(new Buffers)
 {
     _doErosion=false;
     _enableCylinderWarp=false;
@@ -277,27 +284,23 @@ void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandi
     //calcualte the min_max contour sizes
     int minSize=_minSize*std::max(thresImg.cols,thresImg.rows)*4;
     int maxSize=_maxSize*std::max(thresImg.cols,thresImg.rows)*4;
-    auto& contours2 = contours;
-
-    cv::findContours ( thresImg , contours2, cv::RETR_LIST, cv::CHAIN_APPROX_NONE );
+    ContourFinder& finder=_buffers->contourFinder;
+    finder.find ( thresImg,minSize,maxSize );
     vector<Point>  approxCurve;
     ///for each contour, analyze if it is a paralelepiped likely to be the marker
 
-    for ( unsigned int i=0;i<contours2.size();i++ )
+    for ( unsigned int i=0;i<finder.contours.size();i++ )
     {
-
-
-        //check it is a possible element by first checking is has enough points
-        if ( minSize< contours2[i].size() &&contours2[i].size()<maxSize  )
+        const Contour& contour=finder.contours[i];
         {
             //approximate to a poligon
-            approxPolyDP (  contours2[i]  ,approxCurve , double ( contours2[i].size() ) *0.05 , true );
+            Mat contourPoints ( contour.size,1,CV_32SC2,finder.points.data() +contour.offset );
+            approxPolyDP ( contourPoints,approxCurve , double ( contour.size ) *0.05 , true );
             // 				drawApproxCurve(copy,approxCurve,Scalar(0,0,255));
             //check that the poligon has 4 points
             if ( approxCurve.size() ==4 )
             {
 
-//  	   drawContour(input,contours2[i],Scalar(255,0,225));
 //  		  namedWindow("input");
 //  		imshow("input",input);
 //  	 	waitKey(0);
@@ -395,7 +398,9 @@ void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandi
     for (size_t i=0;i<MarkerCanditates.size();i++) {
         if (!toRemove[i]) {
             OutMarkerCanditates.push_back(MarkerCanditates[i]);
-            OutMarkerCanditates.back().contour=contours2[ MarkerCanditates[i].idx];
+            const Contour& contour=finder.contours[ MarkerCanditates[i].idx];
+            const Point* points=finder.points.data() +contour.offset;
+            OutMarkerCanditates.back().contour.assign ( points,points+contour.size );
             if (swapped[i] && _enableCylinderWarp )//if the corners where swapped, it is required to reverse here the points so that they are in the same order
                 reverse(OutMarkerCanditates.back().contour.begin(),OutMarkerCanditates.back().contour.end());//????
         }
@@ -434,7 +439,7 @@ void MarkerDetector::thresHold ( int method,const Mat &grey,Mat &out,double para
         //However, some times there are small holes in the marker contour that makes
         //the contour detector not to find it properly
         //if there is a missing pixel
-        contours.clear();
+        std::vector<std::vector<cv::Point> > contours;
         cv::Canny ( grey, out, param1, param2, 5, true );
         cv::findContours(out, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
         cv::drawContours(out, contours, -1, cv::Scalar(255, 255, 255), 2, cv::LINE_4);

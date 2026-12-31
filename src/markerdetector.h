@@ -29,6 +29,7 @@ or implied, of Rafael Muñoz Salinas.
 #define _ARUCO_MarkerDetector_H
 #include <opencv2/core.hpp>
 #include <cstdio>
+#include <memory>
 #include "cameraparameters.h"
 #include "exports.h"
 #include "marker.h"
@@ -61,6 +62,10 @@ class ARUCO_EXPORTS  MarkerDetector
     vector<cv::Point> contour;//all the points of its contour
     int idx;//index position in the global contour list
   };
+
+  //storage kept between calls to detect(), so that it doesn't allocate
+  struct Buffers;
+  std::unique_ptr<Buffers> _buffers;
 public:
 
     /**
@@ -275,7 +280,6 @@ public:
     * This function returns in candidates all the rectangles found in a thresolded image
     */
     void detectRectangles(const cv::Mat &thresImg,vector<MarkerCandidate> & candidates);
-    std::vector<std::vector<cv::Point>> contours;
     //Current threshold method
     ThresholdMethods _thresMethod;
     //Threshold parameters
