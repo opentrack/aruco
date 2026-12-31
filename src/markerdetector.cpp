@@ -277,11 +277,9 @@ void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandi
     //calcualte the min_max contour sizes
     int minSize=_minSize*std::max(thresImg.cols,thresImg.rows)*4;
     int maxSize=_maxSize*std::max(thresImg.cols,thresImg.rows)*4;
-    std::vector<std::vector<cv::Point> > contours2;
-    std::vector<cv::Vec4i> hierarchy2;
+    auto& contours2 = contours;
 
-    thresImg.copyTo ( thres2 );
-    cv::findContours ( thres2 , contours2, hierarchy2,cv::RETR_LIST, cv::CHAIN_APPROX_NONE );
+    cv::findContours ( thresImg , contours2, cv::RETR_LIST, cv::CHAIN_APPROX_NONE );
     vector<Point>  approxCurve;
     ///for each contour, analyze if it is a paralelepiped likely to be the marker
 
