@@ -34,6 +34,8 @@ or implied, of Rafael Muñoz Salinas.
 #else
 #   include <opencv2/calib.hpp>
 #endif
+#include <climits>
+#include <cstdint>
 #include "arucofidmarkers.h"
 #include "contours.hpp"
 #include "subpixelcorner.h"
@@ -736,19 +738,66 @@ void MarkerDetector::findBestCornerInRegion_harris ( const cv::Mat  & grey,vecto
 }
 
 
+namespace
+{
+
+//Least-squares fit of a line to integer points. The sums are exact.
+class LineFit
+{
+    int64_t n=0,sumX=0,sumY=0,sumXX=0,sumYY=0,sumXY=0;
+    int minX=INT_MAX,maxX=INT_MIN,minY=INT_MAX,maxY=INT_MIN;
+
+public:
+    void addPoint ( Point p );
+    //Stores the line's A,B,C with Ax+By+C=0. Returns false if the points don't determine a line.
+    bool getLine ( Point3d &line ) const;
+};
+
+void LineFit::addPoint ( Point p )
+{
+    n++;
+    sumX+=p.x;
+    sumY+=p.y;
+    sumXX+= ( int64_t ) p.x*p.x;
+    sumYY+= ( int64_t ) p.y*p.y;
+    sumXY+= ( int64_t ) p.x*p.y;
+    minX=std::min ( minX,p.x );
+    maxX=std::max ( maxX,p.x );
+    minY=std::min ( minY,p.y );
+    maxY=std::max ( maxY,p.y );
+}
+
+bool LineFit::getLine ( Point3d &line ) const
+{
+    if ( n==0 )
+        return false;
+    //y=Ax+C for a line closer to horizontal, otherwise x=By+C
+    const bool isHorizontal=maxX-minX>maxY-minY;
+    const int64_t denominator=isHorizontal ? n*sumXX-sumX*sumX : n*sumYY-sumY*sumY;
+    if ( denominator==0 )
+        return false;
+    const double slope=double ( n*sumXY-sumX*sumY ) /double ( denominator );
+    if ( isHorizontal )
+        line=Point3d ( slope,-1,( double ( sumY )-slope*double ( sumX ) ) /double ( n ) );
+    else
+        line=Point3d ( -1,slope,( double ( sumX )-slope*double ( sumY ) ) /double ( n ) );
+    return true;
+}
+
+} // namespace
+
 /**
  *
  *
  */
 void MarkerDetector::refineCandidateLines(MarkerDetector::MarkerCandidate& candidate)
 {
-      const Point* points=_buffers->contourFinder.points.data()+candidate.contour.offset;
-      const vector<Point> contour(points,points+candidate.contour.size);
+      const Point* contour=_buffers->contourFinder.points.data()+candidate.contour.offset;
+      const int contourSize=candidate.contour.size;
       // search corners on the contour vector
-      vector<unsigned int> cornerIndex;
-      cornerIndex.resize(4);
-      for(unsigned int j=0; j<contour.size(); j++) {
-        for(unsigned int k=0; k<4; k++) {
+      int cornerIndex[4]={0,0,0,0};
+      for(int j=0; j<contourSize; j++) {
+        for(int k=0; k<4; k++) {
           if(contour[j].x==candidate.corners[k].x && contour[j].y==candidate.corners[k].y) {
             cornerIndex[k] = j;
           }
@@ -764,124 +813,33 @@ void MarkerDetector::refineCandidateLines(MarkerDetector::MarkerCandidate& candi
       else inverse = true;
 
 
-      // get pixel vector for each line of the marker
+      // fit a line to the pixels of each side of the marker
       int inc = 1;
       if(inverse) inc = -1;
 
-      vector<std::vector<cv::Point> > contourLines;
-      contourLines.resize(4);
-      for(unsigned int l=0; l<4; l++) {
-        for(int j=(int)cornerIndex[l]; j!=(int)cornerIndex[(l+1)%4]; j+=inc) {
-          if(j==(int)contour.size() && !inverse) j=0;
-          else if(j==0 && inverse) j=contour.size()-1;
-          contourLines[l].push_back(contour[j]);
-          if(j==(int)cornerIndex[(l+1)%4]) break; // this has to be added because of the previous ifs
+      Point3d lines[4];
+      bool hasLine[4];
+      for(int l=0; l<4; l++) {
+        const int lastIndex=cornerIndex[(l+1)%4];
+        LineFit fit;
+        for(int j=cornerIndex[l]; j!=lastIndex; j+=inc) {
+          if(j==contourSize && !inverse) j=0;
+          else if(j==0 && inverse) j=contourSize-1;
+          fit.addPoint(contour[j]);
+          if(j==lastIndex) break; // this has to be added because of the previous ifs
         }
-
+        hasLine[l]=fit.getLine(lines[l]);
       }
 
-      // interpolate marker lines
-      vector<Point3f> lines;
-      lines.resize(4);
-      for(unsigned int j=0; j<lines.size(); j++) interpolate2Dline(contourLines[j], lines[j]);
-
-      // get cross points of lines
-      vector<Point2f> crossPoints;
-      crossPoints.resize(4);
-      for(unsigned int i=0; i<4; i++)
-        crossPoints[i] = getCrossPoint( lines[(i-1)%4], lines[i] );
-
-      // reassing points
-      for(unsigned int j=0; j<4; j++)
-        candidate.corners[j] = crossPoints[j];
-}
-
-
-/**
- */
-void MarkerDetector::interpolate2Dline( const std::vector< Point >& inPoints, Point3f& outLine)
-{
-
-  float minX, maxX, minY, maxY;
-  minX = maxX = inPoints[0].x;
-  minY = maxY = inPoints[0].y;
-  for(unsigned int i=1; i<inPoints.size(); i++)  {
-    if(inPoints[i].x < minX) minX = inPoints[i].x;
-    if(inPoints[i].x > maxX) maxX = inPoints[i].x;
-    if(inPoints[i].y < minY) minY = inPoints[i].y;
-    if(inPoints[i].y > maxY) maxY = inPoints[i].y;
-  }
-
-    // create matrices of equation system
-    Mat A(inPoints.size(),2,CV_32FC1, Scalar(0));
-    Mat B(inPoints.size(),1,CV_32FC1, Scalar(0));
-    Mat X;
-
-
-
-    if( maxX-minX > maxY-minY ) {
-      // Ax + C = y
-      for (int i=0; i<inPoints.size(); i++) {
-
-          A.at<float>(i, 0) = inPoints[i].x;
-          A.at<float>(i, 1) = 1.;
-          B.at<float>(i, 0) = inPoints[i].y;
-
+      // move each corner to the cross point of its two sides
+      for(int i=0; i<4; i++) {
+        const int previous=(i+3)%4;
+        const Point3d &a=lines[previous],&b=lines[i];
+        const double determinant=a.x*b.y-b.x*a.y;
+        if(hasLine[previous] && hasLine[i] && determinant!=0)
+          candidate.corners[i]=Point2f((a.y*b.z-b.y*a.z)/determinant,(a.z*b.x-b.z*a.x)/determinant);
       }
-
-      // solve system
-      solve(A,B,X, DECOMP_SVD);
-      // return Ax + By + C
-      outLine = Point3f(X.at<float>(0,0), -1., X.at<float>(1,0));
-    }
-    else {
-      // By + C = x
-      for (int i=0; i<inPoints.size(); i++) {
-
-          A.at<float>(i, 0) = inPoints[i].y;
-          A.at<float>(i, 1) = 1.;
-          B.at<float>(i, 0) = inPoints[i].x;
-
-      }
-
-      // solve system
-      solve(A,B,X, DECOMP_SVD);
-      // return Ax + By + C
-      outLine = Point3f(-1., X.at<float>(0,0), X.at<float>(1,0));
-    }
-
 }
-
-/**
- */
-Point2f MarkerDetector::getCrossPoint(const cv::Point3f& line1, const cv::Point3f& line2)
-{
-
-    // create matrices of equation system
-    Mat A(2,2,CV_32FC1, Scalar(0));
-    Mat B(2,1,CV_32FC1, Scalar(0));
-    Mat X;
-
-    A.at<float>(0, 0) = line1.x;
-    A.at<float>(0, 1) = line1.y;
-    B.at<float>(0, 0) = -line1.z;
-
-    A.at<float>(1, 0) = line2.x;
-    A.at<float>(1, 1) = line2.y;
-    B.at<float>(1, 0) = -line2.z;
-
-    // solve system
-    solve(A,B,X, DECOMP_SVD);
-    return Point2f(X.at<float>(0,0), X.at<float>(1,0));
-
-}
-
-
-
-
-
-
-
 
 /************************************
  *
