@@ -230,6 +230,7 @@ public:
      * @return true if the operation succeed
      */
     bool warp(cv::Mat &in,cv::Mat &out,cv::Size size, std::vector<cv::Point2f> points);
+    bool warp(const cv::Mat &in,cv::Mat &out,cv::Size size,const cv::Point2f (&points)[4]);
 
 
 

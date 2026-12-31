@@ -26,4 +26,8 @@ set(perms PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 set(perms2 ${perms} OWNER_EXECUTE GROUP_EXECUTE WORLD_EXECUTE)
 
 file(GLOB hdrs "${CMAKE_CURRENT_SOURCE_DIR}/*.h" LIST_DIRECTORIES FALSE)
-file(COPY ${hdrs} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/include/aruco" USE_SOURCE_PERMISSIONS)
+# unlike file(COPY), configure_file() copies a header again when it changes
+foreach(hdr IN LISTS hdrs)
+    get_filename_component(name "${hdr}" NAME)
+    configure_file("${hdr}" "${CMAKE_CURRENT_BINARY_DIR}/include/aruco/${name}" COPYONLY)
+endforeach()

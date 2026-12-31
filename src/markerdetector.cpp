@@ -37,6 +37,7 @@ or implied, of Rafael Muñoz Salinas.
 #include <climits>
 #include <cstdint>
 #include "arucofidmarkers.h"
+#include "adaptivethreshold.hpp"
 #include "contours.hpp"
 #include "subpixelcorner.h"
 using namespace std;
@@ -54,6 +55,10 @@ struct MarkerDetector::MarkerCandidate
 
 struct MarkerDetector::Buffers
 {
+    AdaptiveThreshold adaptiveThreshold;
+    //One row whose first pixels are the member variable thres
+    cv::Mat thresPixels;
+    cv::Mat canonicalMarker;
     ContourFinder contourFinder;
     std::vector<cv::Range> polygonStack;
     std::vector<cv::Point> approxCurve;
@@ -200,12 +205,23 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
         ThresParam2/=float ( red_den );
     }
 
+    //the size changes with the caller's region of interest, so keep the largest allocation
+    if ( imgToBeThresHolded.type() ==CV_8UC1 && !imgToBeThresHolded.empty() )
+    {
+        Mat& pixels=_buffers->thresPixels;
+        const int numPixels=imgToBeThresHolded.rows*imgToBeThresHolded.cols;
+        if ( pixels.cols<numPixels )
+            pixels.create ( 1,numPixels,CV_8UC1 );
+        thres=pixels.colRange ( 0,numPixels ).reshape ( 1,imgToBeThresHolded.rows );
+    }
+
     ///Do threshold the image and detect contours
     thresHold ( _thresMethod,imgToBeThresHolded,thres,ThresParam1,ThresParam2 );
     //an erosion might be required to detect chessboard like boards
     if ( _doErosion )
     {
-        erode ( thres,thres2,cv::Mat() );
+        //without BORDER_ISOLATED, erode() reads the pixels an earlier, larger image left past the edges of thres
+        erode ( thres,thres2,cv::Mat(),cv::Point ( -1,-1 ),1,cv::BORDER_CONSTANT|cv::BORDER_ISOLATED );
         thres2.copyTo(thres); //vs thres=thres2;
     }
     //find all rectangles in the thresholdes image
@@ -237,11 +253,11 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
     for ( unsigned int i=0;i<MarkerCanditates.size();i++ )
     {
         //Find proyective homography
-        Mat canonicalMarker;
+        Mat& canonicalMarker=_buffers->canonicalMarker;
         bool resW=false;
         if (_enableCylinderWarp)
             resW=warp_cylinder( grey,canonicalMarker,Size ( _markerWarpSize,_markerWarpSize ),MarkerCanditates[i] );
-        else  resW=warp ( grey,canonicalMarker,Size ( _markerWarpSize,_markerWarpSize ),vector<Point2f> ( MarkerCanditates[i].corners,MarkerCanditates[i].corners+4 ) );
+        else  resW=warp ( grey,canonicalMarker,Size ( _markerWarpSize,_markerWarpSize ),MarkerCanditates[i].corners );
         if (resW) {
             int nRotations;
             int id= ( *markerIdDetector_ptrfunc ) ( canonicalMarker,nRotations );
@@ -435,7 +451,7 @@ void MarkerDetector::thresHold ( int method,const Mat &grey,Mat &out,double para
         if ( param1<3 ) param1=3;
         else if ( ( ( int ) param1 ) %2 !=1 ) param1= ( int ) ( param1+1 );
 
-        cv::adaptiveThreshold ( grey,out,255,ADAPTIVE_THRESH_MEAN_C,THRESH_BINARY_INV,param1,param2 );
+        _buffers->adaptiveThreshold.apply ( grey,out,( int ) param1,param2 );
         break;
     case CANNY:
     {
@@ -466,15 +482,48 @@ bool MarkerDetector::warp ( Mat &in,Mat &out,Size size, vector<Point2f> points )
 {
 
     if ( points.size() !=4 ) return false;
-    //obtain the perspective transform
-    Point2f  pointsRes[4],pointsIn[4];
-    for ( int i=0;i<4;i++ ) pointsIn[i]=points[i];
-    pointsRes[0]= ( Point2f ( 0,0 ) );
-    pointsRes[1]= Point2f ( size.width-1,0 );
-    pointsRes[2]= Point2f ( size.width-1,size.height-1 );
-    pointsRes[3]= Point2f ( 0,size.height-1 );
-    Mat M=getPerspectiveTransform ( pointsIn,pointsRes );
-    cv::warpPerspective ( in, out,  M, size,cv::INTER_NEAREST );
+    const Point2f corners[4]={points[0],points[1],points[2],points[3]};
+    return warp ( in,out,size,corners );
+}
+
+bool MarkerDetector::warp ( const Mat &in,Mat &out,Size size,const Point2f ( &points ) [4] )
+{
+    if ( in.type() !=CV_8UC1 || in.data==out.data || size.width<2 || size.height<2 )
+    {
+        const Point2f pointsRes[4]={Point2f ( 0,0 ),Point2f ( size.width-1,0 ),Point2f ( size.width-1,size.height-1 ),Point2f ( 0,size.height-1 ) };
+        cv::warpPerspective ( in,out,getPerspectiveTransform ( points,pointsRes ),size,cv::INTER_NEAREST );
+        return true;
+    }
+
+    //the unit square's homography. P. Heckbert, "Fundamentals of Texture Mapping and Image Warping", 1989
+    const Point2d p0=points[0],p1=points[1],p2=points[2],p3=points[3];
+    const Point2d d1=p1-p2,d2=p3-p2,s=p0-p1+p2-p3;
+    const double determinant=d1.cross ( d2 );
+    if ( determinant==0 )
+        return false;
+    const double g=s.cross ( d2 ) /determinant,h=d1.cross ( s ) /determinant;
+    const Point2d xAxis= ( p1-p0+g*p1 ) / ( size.width-1. ),yAxis= ( p3-p0+h*p3 ) / ( size.height-1. );
+    const double wx=g/ ( size.width-1. ),wy=h/ ( size.height-1. );
+
+    out.create ( size,CV_8UC1 );
+    for ( int y=0;y<size.height;y++ )
+    {
+        uchar* const row=out.ptr ( y );
+        const Point2d first=p0+y*yAxis;
+        const double firstW=1+y*wy;
+        for ( int x=0;x<size.width;x++ )
+        {
+            const double scale=1/ ( firstW+x*wx ),inX= ( first.x+x*xAxis.x ) *scale,inY= ( first.y+x*xAxis.y ) *scale;
+            row[x]=0;
+            //converting a double outside int's range is undefined
+            if ( inX>=-1 && inX<=in.cols && inY>=-1 && inY<=in.rows )
+            {
+                const int column=cvRound ( inX ),line=cvRound ( inY );
+                if ( column>=0 && column<in.cols && line>=0 && line<in.rows )
+                    row[x]=in.ptr ( line ) [column];
+            }
+        }
+    }
     return true;
 }
 
