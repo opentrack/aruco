@@ -198,4 +198,158 @@ void ContourFinder::find(const cv::Mat& img, int minSize, int maxSize)
     std::reverse(contours.begin(), contours.end());
 }
 
+// The Ramer-Douglas-Peucker algorithm, then OpenCV's removal of vertices on almost straight lines.
+// It follows approxPolyDP_() in OpenCV's approx.cpp step by step. That file has this notice:
+//
+//                        Intel License Agreement
+//                For Open Source Computer Vision Library
+//
+// Copyright (C) 2000, Intel Corporation, all rights reserved.
+// Third party copyrights are property of their respective owners.
+//
+// Redistribution and use in source and binary forms, with or without modification,
+// are permitted provided that the following conditions are met:
+//
+//   * Redistribution's of source code must retain the above copyright notice,
+//     this list of conditions and the following disclaimer.
+//
+//   * Redistribution's in binary form must reproduce the above copyright notice,
+//     this list of conditions and the following disclaimer in the documentation
+//     and/or other materials provided with the distribution.
+//
+//   * The name of Intel Corporation may not be used to endorse or promote products
+//     derived from this software without specific prior written permission.
+//
+// This software is provided by the copyright holders and contributors "as is" and
+// any express or implied warranties, including, but not limited to, the implied
+// warranties of merchantability and fitness for a particular purpose are disclaimed.
+// In no event shall the Intel Corporation or contributors be liable for any direct,
+// indirect, incidental, special, exemplary, or consequential damages
+// (including, but not limited to, procurement of substitute goods or services;
+// loss of use, data, or profits; or business interruption) however caused
+// and on any theory of liability, whether in contract, strict liability,
+// or tort (including negligence or otherwise) arising in any way out of
+// the use of this software, even if advised of the possibility of such damage.
+
+void approximatePolygon(const cv::Point* points, int numPoints, double epsilon,
+                        std::vector<cv::Range>& stack, std::vector<cv::Point>& polygon)
+{
+    polygon.clear();
+    stack.clear();
+    if (numPoints <= 0)
+        return;
+
+    const double maxDist2 = epsilon * epsilon;
+
+    // Cut the contour in two at a point and the point farthest from it.
+    int from = 0, to = 0;
+    int farthestDist2 = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        from = to;
+        farthestDist2 = 0;
+        const cv::Point pt = points[from];
+        auto findFarthest = [&](int begin, int end) {
+            for (int k = begin; k < end; k++)
+            {
+                const int dx = points[k].x - pt.x, dy = points[k].y - pt.y, dist2 = dx*dx + dy*dy;
+                if (dist2 > farthestDist2)
+                {
+                    farthestDist2 = dist2;
+                    to = k;
+                }
+            }
+        };
+        findFarthest(from + 1, numPoints);
+        findFarthest(0, from);
+    }
+
+    if (farthestDist2 <= maxDist2)
+        polygon.push_back(points[from]);
+    else
+    {
+        stack.push_back({to, from});
+        stack.push_back({from, to});
+    }
+
+    while (!stack.empty())
+    {
+        const cv::Range range = stack.back();
+        stack.pop_back();
+        const cv::Point a = points[range.start], b = points[range.end];
+        const double dx = b.x - a.x, dy = b.y - a.y, length2 = dx*dx + dy*dy;
+        // Squared distances to the line segment from a to b, times length2.
+        double farthest = 0;
+        int split = -1;
+        auto findFarthest = [&](int begin, int end) {
+            for (int k = begin; k < end; k++)
+            {
+                const cv::Point pt = points[k];
+                const int ax = pt.x - a.x, ay = pt.y - a.y;
+                const double projection = ax*dx + ay*dy;
+                double dist;
+                if (projection < 0)
+                    dist = (ax*ax + ay*ay) * length2;
+                else if (projection > length2)
+                {
+                    const int bx = pt.x - b.x, by = pt.y - b.y;
+                    dist = (bx*bx + by*by) * length2;
+                }
+                else
+                {
+                    const double cross = ay*dx - ax*dy;
+                    dist = cross * cross;
+                }
+                if (dist > farthest)
+                {
+                    farthest = dist;
+                    split = k;
+                }
+            }
+        };
+        if (range.start < range.end)
+            findFarthest(range.start + 1, range.end);
+        else
+        {
+            findFarthest(range.start + 1, numPoints);
+            findFarthest(0, range.end);
+        }
+
+        if (farthest > maxDist2 * length2)
+        {
+            stack.push_back({split, range.end});
+            stack.push_back({range.start, split});
+        }
+        else
+            polygon.push_back(a);
+    }
+
+    // Drop the vertices that lie almost on the line between their neighbors.
+    const int numVertices = (int)polygon.size();
+    int numLeft = numVertices, numWritten = 0;
+    cv::Point last = polygon[(size_t)numVertices - 1], pt = polygon[0];
+    for (int i = 0; i < numVertices && numLeft > 2; i++)
+    {
+        const cv::Point next = polygon[(size_t)((i + 1) % numVertices)];
+        const double dx = next.x - last.x, dy = next.y - last.y;
+        const double cross = (pt.x - last.x)*dy - (pt.y - last.y)*dx;
+        const int dot = (pt.x - last.x)*(next.x - pt.x) + (pt.y - last.y)*(next.y - pt.y);
+        if (cross*cross <= .5*maxDist2*(dx*dx + dy*dy) && (dx != 0 || dy != 0) && dot >= 0)
+        {
+            // The vertex after a dropped one always stays.
+            numLeft--;
+            last = next;
+            i++;
+            pt = polygon[(size_t)((i + 1) % numVertices)];
+        }
+        else
+        {
+            last = pt;
+            pt = next;
+        }
+        polygon[(size_t)numWritten++] = last;
+    }
+    polygon.resize((size_t)numLeft);
+}
+
 }

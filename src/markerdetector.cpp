@@ -47,6 +47,8 @@ namespace aruco
 struct MarkerDetector::Buffers
 {
     ContourFinder contourFinder;
+    std::vector<cv::Range> polygonStack;
+    std::vector<cv::Point> approxCurve;
 };
 
 /************************************
@@ -286,7 +288,7 @@ void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandi
     int maxSize=_maxSize*std::max(thresImg.cols,thresImg.rows)*4;
     ContourFinder& finder=_buffers->contourFinder;
     finder.find ( thresImg,minSize,maxSize );
-    vector<Point>  approxCurve;
+    vector<Point>& approxCurve=_buffers->approxCurve;
     ///for each contour, analyze if it is a paralelepiped likely to be the marker
 
     for ( unsigned int i=0;i<finder.contours.size();i++ )
@@ -294,8 +296,7 @@ void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandi
         const Contour& contour=finder.contours[i];
         {
             //approximate to a poligon
-            Mat contourPoints ( contour.size,1,CV_32SC2,finder.points.data() +contour.offset );
-            approxPolyDP ( contourPoints,approxCurve , double ( contour.size ) *0.05 , true );
+            approximatePolygon ( finder.points.data() +contour.offset,contour.size,double ( contour.size ) *0.05,_buffers->polygonStack,approxCurve );
             // 				drawApproxCurve(copy,approxCurve,Scalar(0,0,255));
             //check that the poligon has 4 points
             if ( approxCurve.size() ==4 )

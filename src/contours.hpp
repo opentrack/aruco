@@ -26,4 +26,8 @@ public:
     void find(const cv::Mat& img, int minSize, int maxSize);
 };
 
+// Stores in polygon the vertices cv::approxPolyDP returns for a closed contour.
+void approximatePolygon(const cv::Point* points, int numPoints, double epsilon,
+                        std::vector<cv::Range>& stack, std::vector<cv::Point>& polygon);
+
 }
