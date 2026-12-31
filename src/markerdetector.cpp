@@ -56,6 +56,8 @@ struct MarkerDetector::MarkerCandidate
 struct MarkerDetector::Buffers
 {
     AdaptiveThreshold adaptiveThreshold;
+    //A color input converted to gray
+    cv::Mat convertedInput;
     //One row whose first pixels are the member variable thres
     cv::Mat thresPixels;
     cv::Mat canonicalMarker;
@@ -170,8 +172,14 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
 
 
     //it must be a 3 channel image
-    if ( input.type() ==CV_8UC3 )   cv::cvtColor ( input,grey,cv::COLOR_BGR2GRAY );
-    else     grey=input;
+    if ( input.type() ==CV_8UC3 )
+    {
+        //not into grey, which can still point at the pixels of an earlier gray input that the caller has freed
+        cv::cvtColor ( input,_buffers->convertedInput,cv::COLOR_BGR2GRAY );
+        grey=_buffers->convertedInput;
+    }
+    else
+        grey=input;
 
 
 //     cv::cvtColor(grey,_ssImC ,CV_GRAY2BGR); //DELETE
