@@ -44,24 +44,7 @@ using namespace cv;
 class ARUCO_EXPORTS  MarkerDetector
 {
   //Represent a candidate to be a maker
-  class MarkerCandidate: public Marker{
-  public:
-    MarkerCandidate(){}
-    MarkerCandidate(const Marker &M): Marker(M){}
-    MarkerCandidate(const  MarkerCandidate &M): Marker(M){
-      contour=M.contour;
-      idx=M.idx;
-    }
-    MarkerCandidate & operator=(const  MarkerCandidate &M){
-      (*(Marker*)this)=(*(Marker*)&M);
-      contour=M.contour;
-      idx=M.idx;
-      return *this;
-    }
-
-    vector<cv::Point> contour;//all the points of its contour
-    int idx;//index position in the global contour list
-  };
+  struct MarkerCandidate;
 
   //storage kept between calls to detect(), so that it doesn't allocate
   struct Buffers;
@@ -237,9 +220,7 @@ public:
 
     /**Returns a list candidates to be markers (rectangles), for which no valid id was found after calling detectRectangles
      */
-    const vector<std::vector<cv::Point2f> > &getCandidates() {
-        return _candidates;
-    }
+    const vector<std::vector<cv::Point2f> > &getCandidates();
 
     /**Given the iput image with markers, creates an output image with it in the canonical position
      * @param in input image
@@ -307,6 +288,7 @@ public:
     /**
      */
     int perimeter(std::vector<cv::Point2f> &a);
+    int perimeter(const cv::Point2f *corners,size_t numCorners);
 
 
 //     //GL routines
@@ -326,25 +308,6 @@ public:
     void interpolate2Dline( const vector< cv::Point > &inPoints, cv::Point3f &outLine);
     cv::Point2f getCrossPoint(const cv::Point3f& line1, const cv::Point3f& line2);
 
-
-    /**Given a vector vinout with elements and a boolean vector indicating the lements from it to remove,
-     * this function remove the elements
-     * @param vinout
-     * @param toRemove
-     */
-    template<typename T>
-    void removeElements(vector<T> & vinout,const vector<bool> &toRemove)
-    {
-       //remove the invalid ones by setting the valid in the positions left by the invalids
-      size_t indexValid=0;
-      for (size_t i=0;i<toRemove.size();i++) {
-        if (!toRemove[i]) {
-            if (indexValid!=i) vinout[indexValid]=vinout[i];
-            indexValid++;
-        }
-      }
-      vinout.resize(indexValid);
-    }
 
     //graphical debug
     void drawApproxCurve(cv::Mat &in,std::vector<cv::Point>  &approxCurve ,cv::Scalar color);

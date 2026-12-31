@@ -57,7 +57,7 @@ public:
     int id;
     //size of the markers sides in meters
     float ssize;
-    //matrices of rotation and translation respect to the camera
+    //matrices of rotation and translation respect to the camera. Empty until calculateExtrinsics() is called
     cv::Mat Rvec,Tvec;
 
     /**
@@ -66,6 +66,9 @@ public:
     /**
      */
     Marker(const Marker &M);
+    Marker(Marker &&M)=default;
+    Marker & operator=(const Marker &M)=default;
+    Marker & operator=(Marker &&M)=default;
     /**
      */
     Marker(const  std::vector<cv::Point2f> &corners,int _id=-1);
@@ -137,10 +140,10 @@ public:
             str<<"("<<M[i].x<< ","<<M[i].y<<") ";
         str<<"Txyz=";
         for (int i=0;i<3;i++)
-            str<<M.Tvec.ptr<float>(0)[i]<<" ";
+            str<<(M.Tvec.empty() ? -999999 : M.Tvec.ptr<float>(0)[i])<<" ";
         str<<"Rxyz=";
         for (int i=0;i<3;i++)
-            str<<M.Rvec.ptr<float>(0)[i]<<" ";
+            str<<(M.Rvec.empty() ? -999999 : M.Rvec.ptr<float>(0)[i])<<" ";
 
         return str;
     }

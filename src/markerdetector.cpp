@@ -34,7 +34,6 @@ or implied, of Rafael Muñoz Salinas.
 #else
 #   include <opencv2/calib.hpp>
 #endif
-#include <valarray>
 #include "arucofidmarkers.h"
 #include "contours.hpp"
 #include "subpixelcorner.h"
@@ -44,12 +43,41 @@ using namespace cv;
 namespace aruco
 {
 
+struct MarkerDetector::MarkerCandidate
+{
+    cv::Point2f corners[4];
+    Contour contour;
+    bool isIdentified=false;
+};
+
 struct MarkerDetector::Buffers
 {
     ContourFinder contourFinder;
     std::vector<cv::Range> polygonStack;
     std::vector<cv::Point> approxCurve;
+    std::vector<MarkerCandidate> candidates;
+    std::vector<unsigned char> toRemove;
+    //Markers whose storage the next results take over
+    std::vector<Marker> spareMarkers;
 };
+
+//More than an image is expected to show. The rest is freed.
+static constexpr size_t maxSpareMarkers=256;
+
+//Moves the elements that stay to the front, in the same order, and returns how many there are.
+template<typename T>
+static size_t moveRemovedToEnd ( vector<T> &v,const vector<unsigned char> &toRemove )
+{
+    size_t numKept=0;
+    for ( size_t i=0;i<v.size();i++ )
+        if ( !toRemove[i] )
+        {
+            if ( numKept!=i )
+                std::swap ( v[numKept],v[i] );
+            numKept++;
+        }
+    return numKept;
+}
 
 /************************************
  *
@@ -142,7 +170,14 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
 //     cv::cvtColor(grey,_ssImC ,CV_GRAY2BGR); //DELETE
 
     //clear input data
-    detectedMarkers.clear();
+    vector<Marker>& spareMarkers=_buffers->spareMarkers;
+    auto clearMarkersFrom=[&] ( size_t first )
+    {
+        for ( size_t i=first;i<detectedMarkers.size() && spareMarkers.size() <maxSpareMarkers;i++ )
+            spareMarkers.push_back ( std::move ( detectedMarkers[i] ) );
+        detectedMarkers.erase ( detectedMarkers.begin() +first,detectedMarkers.end() );
+    };
+    clearMarkersFrom ( 0 );
 
 
     cv::Mat imgToBeThresHolded=grey;
@@ -172,7 +207,7 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
         thres2.copyTo(thres); //vs thres=thres2;
     }
     //find all rectangles in the thresholdes image
-    vector<MarkerCandidate > MarkerCanditates;
+    vector<MarkerCandidate >& MarkerCanditates=_buffers->candidates;
     detectRectangles ( thres,MarkerCanditates );
     //if the image has been downsampled, then calcualte the location of the corners in the original image
     if ( pyrdown_level!=0 )
@@ -182,20 +217,21 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
         for ( unsigned int i=0;i<MarkerCanditates.size();i++ ) {
             for ( int c=0;c<4;c++ )
             {
-                MarkerCanditates[i][c].x=MarkerCanditates[i][c].x*red_den+offInc;
-                MarkerCanditates[i][c].y=MarkerCanditates[i][c].y*red_den+offInc;
+                Point2f& corner=MarkerCanditates[i].corners[c];
+                corner.x=corner.x*red_den+offInc;
+                corner.y=corner.y*red_den+offInc;
             }
             //do the same with the the contour points
-            for ( int c=0;c<MarkerCanditates[i].contour.size();c++ )
+            Point* points=_buffers->contourFinder.points.data() +MarkerCanditates[i].contour.offset;
+            for ( int c=0;c<MarkerCanditates[i].contour.size;c++ )
             {
-                MarkerCanditates[i].contour[c].x=MarkerCanditates[i].contour[c].x*red_den+offInc;
-                MarkerCanditates[i].contour[c].y=MarkerCanditates[i].contour[c].y*red_den+offInc;
+                points[c].x=points[c].x*red_den+offInc;
+                points[c].y=points[c].y*red_den+offInc;
             }
         }
     }
 
     ///identify the markers
-    _candidates.clear();
     for ( unsigned int i=0;i<MarkerCanditates.size();i++ )
     {
         //Find proyective homography
@@ -203,19 +239,30 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
         bool resW=false;
         if (_enableCylinderWarp)
             resW=warp_cylinder( grey,canonicalMarker,Size ( _markerWarpSize,_markerWarpSize ),MarkerCanditates[i] );
-        else  resW=warp ( grey,canonicalMarker,Size ( _markerWarpSize,_markerWarpSize ),MarkerCanditates[i] );
+        else  resW=warp ( grey,canonicalMarker,Size ( _markerWarpSize,_markerWarpSize ),vector<Point2f> ( MarkerCanditates[i].corners,MarkerCanditates[i].corners+4 ) );
         if (resW) {
             int nRotations;
             int id= ( *markerIdDetector_ptrfunc ) ( canonicalMarker,nRotations );
             if ( id!=-1 )
             {
                 if(_cornerMethod==LINES) refineCandidateLines( MarkerCanditates[i] ); // make LINES refinement before lose contour points
-                detectedMarkers.push_back ( MarkerCanditates[i] );
-                detectedMarkers.back().id=id;
+                MarkerCanditates[i].isIdentified=true;
+                if ( spareMarkers.empty() )
+                    detectedMarkers.emplace_back();
+                else
+                {
+                    detectedMarkers.push_back ( std::move ( spareMarkers.back() ) );
+                    spareMarkers.pop_back();
+                }
+                Marker& marker=detectedMarkers.back();
+                marker.assign ( MarkerCanditates[i].corners,MarkerCanditates[i].corners+4 );
+                marker.id=id;
+                marker.ssize=-1;
+                marker.Rvec.release();
+                marker.Tvec.release();
                 //sort the points so that they are always in the same order no matter the camera orientation
-                std::rotate ( detectedMarkers.back().begin(),detectedMarkers.back().begin() +4-nRotations,detectedMarkers.back().end() );
+                std::rotate ( marker.begin(),marker.begin() +4-nRotations,marker.end() );
             }
-            else _candidates.push_back ( MarkerCanditates[i] );
         }
 
     }
@@ -242,7 +289,8 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
     std::sort ( detectedMarkers.begin(),detectedMarkers.end() );
     //there might be still the case that a marker is detected twice because of the double border indicated earlier,
     //detect and remove these cases
-    vector<bool> toRemove ( detectedMarkers.size(),false );
+    vector<unsigned char>& toRemove=_buffers->toRemove;
+    toRemove.assign ( detectedMarkers.size(),false );
     for ( int i=0;i<int ( detectedMarkers.size() )-1;i++ )
     {
         if ( detectedMarkers[i].id==detectedMarkers[i+1].id && !toRemove[i+1] )
@@ -253,7 +301,7 @@ void MarkerDetector::detect ( const  cv::Mat &input,vector<Marker> &detectedMark
         }
     }
     //remove the markers marker
-    removeElements ( detectedMarkers, toRemove );
+    clearMarkersFrom ( moveRemovedToEnd ( detectedMarkers, toRemove ) );
 
     ///detect the position of detected markers if desired
     if ( camMatrix.rows!=0  && markerSizeMeters>0 )
@@ -277,12 +325,12 @@ void  MarkerDetector::detectRectangles ( const cv::Mat &thres,vector<std::vector
     //create the output
     MarkerCanditates.resize(candidates.size());
     for (size_t i=0;i<MarkerCanditates.size();i++)
-        MarkerCanditates[i]=candidates[i];
+        MarkerCanditates[i].assign(candidates[i].corners,candidates[i].corners+4);
 }
 
-void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandidate> & OutMarkerCanditates)
+void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandidate> & MarkerCanditates)
 {
-    vector<MarkerCandidate>  MarkerCanditates;
+    MarkerCanditates.clear();
     //calcualte the min_max contour sizes
     int minSize=_minSize*std::max(thresImg.cols,thresImg.rows)*4;
     int maxSize=_maxSize*std::max(thresImg.cols,thresImg.rows)*4;
@@ -291,122 +339,75 @@ void MarkerDetector::detectRectangles(const cv::Mat &thresImg,vector<MarkerCandi
     vector<Point>& approxCurve=_buffers->approxCurve;
     ///for each contour, analyze if it is a paralelepiped likely to be the marker
 
-    for ( unsigned int i=0;i<finder.contours.size();i++ )
+    for ( const Contour& contour : finder.contours )
     {
-        const Contour& contour=finder.contours[i];
+        Point* contourPoints=finder.points.data() +contour.offset;
+        //approximate to a poligon
+        approximatePolygon ( contourPoints,contour.size,double ( contour.size ) *0.05,_buffers->polygonStack,approxCurve );
+        //check that the poligon has 4 points and is convex
+        if ( approxCurve.size() !=4 || !isContourConvex ( Mat ( approxCurve ) ) )
+            continue;
+
+        //ensure that the distance between consecutive points is large enough
+        float minDist=1e10;
+        for ( int j=0;j<4;j++ )
         {
-            //approximate to a poligon
-            approximatePolygon ( finder.points.data() +contour.offset,contour.size,double ( contour.size ) *0.05,_buffers->polygonStack,approxCurve );
-            // 				drawApproxCurve(copy,approxCurve,Scalar(0,0,255));
-            //check that the poligon has 4 points
-            if ( approxCurve.size() ==4 )
-            {
-
-//  		  namedWindow("input");
-//  		imshow("input",input);
-//  	 	waitKey(0);
-                //and is convex
-                if ( isContourConvex ( Mat ( approxCurve ) ) )
-                {
-// 					      drawApproxCurve(input,approxCurve,Scalar(255,0,255));
-// 						//ensure that the   distace between consecutive points is large enough
-                    float minDist=1e10;
-                    for ( int j=0;j<4;j++ )
-                    {
-                        float d= std::sqrt ( ( float ) ( approxCurve[j].x-approxCurve[ ( j+1 ) %4].x ) * ( approxCurve[j].x-approxCurve[ ( j+1 ) %4].x ) +
-                                             ( approxCurve[j].y-approxCurve[ ( j+1 ) %4].y ) * ( approxCurve[j].y-approxCurve[ ( j+1 ) %4].y ) );
-                        // 		norm(Mat(approxCurve[i]),Mat(approxCurve[(i+1)%4]));
-                        if ( d<minDist ) minDist=d;
-                    }
-                    //check that distance is not very small
-                    if ( minDist>10 )
-                    {
-                        //add the points
-                        // 	      cout<<"ADDED"<<endl;
-                        MarkerCanditates.push_back ( MarkerCandidate() );
-                        MarkerCanditates.back().idx=i;
-                        for ( int j=0;j<4;j++ )
-                        {
-                            MarkerCanditates.back().push_back ( Point2f ( approxCurve[j].x,approxCurve[j].y ) );
-                        }
-                    }
-                }
-            }
+            const Point side=approxCurve[j]-approxCurve[ ( j+1 ) %4];
+            const float d=std::sqrt ( ( float ) side.x*side.x+side.y*side.y );
+            if ( d<minDist )
+                minDist=d;
         }
-    }
+        if ( minDist<=10 )
+            continue;
 
-// 		 		  namedWindow("input");
-//  		imshow("input",input);
-//  						waitKey(0);
-    ///sort the points in anti-clockwise order
-    valarray<bool> swapped(false,MarkerCanditates.size());//used later
-    for ( unsigned int i=0;i<MarkerCanditates.size();i++ )
-    {
+        MarkerCandidate candidate;
+        candidate.contour=contour;
+        for ( int j=0;j<4;j++ )
+            candidate.corners[j]=Point2f ( approxCurve[j].x,approxCurve[j].y );
 
+        ///sort the points in anti-clockwise order
         //trace a line between the first and second point.
         //if the thrid point is at the right side, then the points are anti-clockwise
-        double dx1 = MarkerCanditates[i][1].x - MarkerCanditates[i][0].x;
-        double dy1 =  MarkerCanditates[i][1].y - MarkerCanditates[i][0].y;
-        double dx2 = MarkerCanditates[i][2].x - MarkerCanditates[i][0].x;
-        double dy2 = MarkerCanditates[i][2].y - MarkerCanditates[i][0].y;
-        double o = ( dx1*dy2 )- ( dy1*dx2 );
-
-        if ( o  < 0.0 )		 //if the third point is in the left side, then sort in anti-clockwise order
+        const Point2d first=candidate.corners[1]-candidate.corners[0],second=candidate.corners[2]-candidate.corners[0];
+        if ( first.cross ( second ) <0 )
         {
-            swap ( MarkerCanditates[i][1],MarkerCanditates[i][3] );
-            swapped[i]=true;
-            //sort the contour points
-//  	    reverse(MarkerCanditates[i].contour.begin(),MarkerCanditates[i].contour.end());//????
-
+            swap ( candidate.corners[1],candidate.corners[3] );
+            //warp_cylinder() needs the contour points in the same order as the corners
+            if ( _enableCylinderWarp )
+                reverse ( contourPoints,contourPoints+contour.size );
         }
+        MarkerCanditates.push_back ( candidate );
     }
 
     /// remove these elements whise corners are too close to each other
-    //first detect candidates
-
-    vector<pair<int,int>  > TooNearCandidates;
+    vector<unsigned char>& toRemove=_buffers->toRemove;
+    toRemove.assign ( MarkerCanditates.size(),false );
     for ( unsigned int i=0;i<MarkerCanditates.size();i++ )
     {
-        // 	cout<<"Marker i="<<i<<MarkerCanditates[i]<<endl;
+        const Point2f* a=MarkerCanditates[i].corners;
         //calculate the average distance of each corner to the nearest corner of the other marker candidate
         for ( unsigned int j=i+1;j<MarkerCanditates.size();j++ )
         {
+            const Point2f* b=MarkerCanditates[j].corners;
             float dist=0;
             for ( int c=0;c<4;c++ )
-                dist+= sqrt ( ( MarkerCanditates[i][c].x-MarkerCanditates[j][c].x ) * ( MarkerCanditates[i][c].x-MarkerCanditates[j][c].x ) + ( MarkerCanditates[i][c].y-MarkerCanditates[j][c].y ) * ( MarkerCanditates[i][c].y-MarkerCanditates[j][c].y ) );
+                dist+= sqrt ( ( a[c].x-b[c].x ) * ( a[c].x-b[c].x ) + ( a[c].y-b[c].y ) * ( a[c].y-b[c].y ) );
             dist/=4;
-            //if distance is too small
+            //if distance is too small, remove the element of the pair with smaller perimeter
             if ( dist< 10 )
-            {
-                TooNearCandidates.push_back ( pair<int,int> ( i,j ) );
-            }
+                toRemove[perimeter ( a,4 ) >perimeter ( b,4 ) ? j : i]=true;
         }
     }
+    MarkerCanditates.resize ( moveRemovedToEnd ( MarkerCanditates,toRemove ) );
+}
 
-    //mark for removal the element of  the pair with smaller perimeter
-    valarray<bool> toRemove ( false,MarkerCanditates.size() );
-    for ( unsigned int i=0;i<TooNearCandidates.size();i++ )
-    {
-        if ( perimeter ( MarkerCanditates[TooNearCandidates[i].first ] ) >perimeter ( MarkerCanditates[ TooNearCandidates[i].second] ) )
-            toRemove[TooNearCandidates[i].second]=true;
-        else toRemove[TooNearCandidates[i].first]=true;
-    }
-
-    //remove the invalid ones
-//     removeElements ( MarkerCanditates,toRemove );
-    //finally, assign to the remaining candidates the contour
-    OutMarkerCanditates.reserve(MarkerCanditates.size());
-    for (size_t i=0;i<MarkerCanditates.size();i++) {
-        if (!toRemove[i]) {
-            OutMarkerCanditates.push_back(MarkerCanditates[i]);
-            const Contour& contour=finder.contours[ MarkerCanditates[i].idx];
-            const Point* points=finder.points.data() +contour.offset;
-            OutMarkerCanditates.back().contour.assign ( points,points+contour.size );
-            if (swapped[i] && _enableCylinderWarp )//if the corners where swapped, it is required to reverse here the points so that they are in the same order
-                reverse(OutMarkerCanditates.back().contour.begin(),OutMarkerCanditates.back().contour.end());//????
-        }
-    }
-
+const vector<std::vector<cv::Point2f> > &MarkerDetector::getCandidates()
+{
+    _candidates.clear();
+    for ( const MarkerCandidate& candidate : _buffers->candidates )
+        if ( !candidate.isIdentified )
+            _candidates.emplace_back ( candidate.corners,candidate.corners+4 );
+    return _candidates;
 }
 
 /************************************
@@ -565,48 +566,39 @@ void setPointIntoImage(cv::Point  &p,cv::Size s) {
  ************************************/
 bool MarkerDetector::warp_cylinder ( Mat &in,Mat &out,Size size, MarkerCandidate& mcand )
 {
-
-    if ( mcand.size() !=4 ) return false;
-
-    //check first the real need for cylinder warping
-//     cout<<"im="<<mcand.contour.size()<<endl;
-
-//     for (size_t i=0;i<mcand.contour.size();i++) {
-//         cv::rectangle(_ssImC ,mcand.contour[i],mcand.contour[i],cv::Scalar(111,111,111),-1 );
-//     }
-//     mcand.draw(imC,cv::Scalar(0,255,0));
+    const vector<Point2f> corners(mcand.corners,mcand.corners+4);
+    const Point* contourPoints=_buffers->contourFinder.points.data()+mcand.contour.offset;
+    const vector<Point> contour(contourPoints,contourPoints+mcand.contour.size);
     //find the 4 different segments of the contour
     vector<int> idxSegments;
-    findCornerPointsInContour(mcand,mcand.contour,idxSegments);
+    findCornerPointsInContour(corners,contour,idxSegments);
     //let us rearrange the points so that the first corner is the one whith smaller idx
     int minIdx=0;
     for (int i=1;i<4;i++)
         if (idxSegments[i] <idxSegments[minIdx]) minIdx=i;
     //now, rotate the points to be in this order
     std::rotate(idxSegments.begin(),idxSegments.begin()+minIdx,idxSegments.end());
-    std::rotate(mcand.begin(),mcand.begin()+minIdx,mcand.end());
+    std::rotate(mcand.corners,mcand.corners+minIdx,mcand.corners+4);
 
 //     cout<<"idxSegments="<<idxSegments[0]<< " "<<idxSegments[1]<< " "<<idxSegments[2]<<" "<<idxSegments[3]<<endl;
     //now, determine the sides that are deformated by cylinder perspective
-    int defrmdSide=findDeformedSidesIdx(mcand.contour,idxSegments);
+    int defrmdSide=findDeformedSidesIdx(contour,idxSegments);
 //     cout<<"Def="<<defrmdSide<<endl;
 
     //instead of removing perspective distortion  of the rectangular region
     //given by the rectangle, we enlarge it a bit to include the deformed parts
-    cv::Point2f center=mcand.getCenter();
     Point2f enlargedRegion[4];
-    for (int i=0;i<4;i++) enlargedRegion[i]=mcand[i];
     if (defrmdSide==0) {
-        enlargedRegion[0]=mcand[0]+(mcand[3]-mcand[0])*1.2;
-        enlargedRegion[1]=mcand[1]+(mcand[2]-mcand[1])*1.2;
-        enlargedRegion[2]=mcand[2]+(mcand[1]-mcand[2])*1.2;
-        enlargedRegion[3]=mcand[3]+(mcand[0]-mcand[3])*1.2;
+        enlargedRegion[0]=mcand.corners[0]+(mcand.corners[3]-mcand.corners[0])*1.2;
+        enlargedRegion[1]=mcand.corners[1]+(mcand.corners[2]-mcand.corners[1])*1.2;
+        enlargedRegion[2]=mcand.corners[2]+(mcand.corners[1]-mcand.corners[2])*1.2;
+        enlargedRegion[3]=mcand.corners[3]+(mcand.corners[0]-mcand.corners[3])*1.2;
     }
     else {
-        enlargedRegion[0]=mcand[0]+(mcand[1]-mcand[0])*1.2;
-        enlargedRegion[1]=mcand[1]+(mcand[0]-mcand[1])*1.2;
-        enlargedRegion[2]=mcand[2]+(mcand[3]-mcand[2])*1.2;
-        enlargedRegion[3]=mcand[3]+(mcand[2]-mcand[3])*1.2;
+        enlargedRegion[0]=mcand.corners[0]+(mcand.corners[1]-mcand.corners[0])*1.2;
+        enlargedRegion[1]=mcand.corners[1]+(mcand.corners[0]-mcand.corners[1])*1.2;
+        enlargedRegion[2]=mcand.corners[2]+(mcand.corners[3]-mcand.corners[2])*1.2;
+        enlargedRegion[3]=mcand.corners[3]+(mcand.corners[2]-mcand.corners[3])*1.2;
     }
     for (size_t i=0;i<4;i++)
         setPointIntoImage(enlargedRegion[i],in.size());
@@ -614,7 +606,7 @@ bool MarkerDetector::warp_cylinder ( Mat &in,Mat &out,Size size, MarkerCandidate
     /*
         cv::Scalar colors[4]={cv::Scalar(0,0,255),cv::Scalar(255,0,0),cv::Scalar(0,255,0),cv::Scalar(111,111,0)};
         for (int i=0;i<4;i++) {
-            cv::rectangle(_ssImC,mcand.contour[idxSegments[i]]-cv::Point(2,2),mcand.contour[idxSegments[i]]+cv::Point(2,2),colors[i],-1 );
+            cv::rectangle(_ssImC,contour[idxSegments[i]]-cv::Point(2,2),contour[idxSegments[i]]+cv::Point(2,2),colors[i],-1 );
             cv::rectangle(_ssImC,enlargedRegion[i]-cv::Point2f(2,2),enlargedRegion[i]+cv::Point2f(2,2),colors[i],-1 );
 
         }*/
@@ -626,8 +618,7 @@ bool MarkerDetector::warp_cylinder ( Mat &in,Mat &out,Size size, MarkerCandidate
 //      cv::waitKey(0);
     //check that the region is into image limits
     //obtain the perspective transform
-    Point2f  pointsRes[4],pointsIn[4];
-    for ( int i=0;i<4;i++ ) pointsIn[i]=mcand[i];
+    Point2f  pointsRes[4];
 
     cv::Size enlargedSize=size;
     enlargedSize.width+=2*enlargedSize.width*0.2;
@@ -642,7 +633,7 @@ bool MarkerDetector::warp_cylinder ( Mat &in,Mat &out,Size size, MarkerCandidate
     cv::warpPerspective ( in, imAux,  M, enlargedSize,cv::INTER_NEAREST);
 
     //now, transform all points to the new image
-    vector<cv::Point> pointsCO(mcand.contour.size());
+    vector<cv::Point> pointsCO(contour.size());
     assert(M.type()==CV_64F);
     assert(M.cols==3 && M.rows==3);
 //     cout<<M<<endl;
@@ -650,9 +641,9 @@ bool MarkerDetector::warp_cylinder ( Mat &in,Mat &out,Size size, MarkerCandidate
     imAux2.setTo(cv::Scalar::all(0));
 
 
-    for (size_t i=0;i<mcand.contour.size();i++) {
-        float inX=mcand.contour[i].x;
-        float inY=mcand.contour[i].y;
+    for (size_t i=0;i<contour.size();i++) {
+        float inX=contour[i].x;
+        float inY=contour[i].y;
         float w= inX * mptr[6]+inY * mptr[7]+mptr[8];
         cv::Point2f pres;
         pointsCO[i].x=( (inX * mptr[0]+inY* mptr[1]+mptr[2])/w)+0.5;
@@ -689,11 +680,9 @@ bool MarkerDetector::warp_cylinder ( Mat &in,Mat &out,Size size, MarkerCandidate
     }
 
 
-//     cout<<"SS="<<mcand.contour.size()<<" "<<pointsCO.size()<<endl;
     //get the central region with the size specified
     cv::Mat centerReg=outIm(cv::Range::all(),cv::Range(0,size.width));
     out=centerReg.clone();
-//     cv::perspectiveTransform(mcand.contour,pointsCO,M);
     //draw them
 //     cv::imshow("out2",out);
 //     cv::imshow("imm",imAux2);
@@ -721,10 +710,15 @@ bool MarkerDetector::isInto ( Mat &contour,vector<Point2f> &b )
  ************************************/
 int MarkerDetector:: perimeter ( vector<Point2f> &a )
 {
+    return perimeter ( a.data(),a.size() );
+}
+
+int MarkerDetector:: perimeter ( const Point2f *a,size_t numCorners )
+{
     int sum=0;
-    for ( unsigned int i=0;i<a.size();i++ )
+    for ( size_t i=0;i<numCorners;i++ )
     {
-        int i2= ( i+1 ) %a.size();
+        size_t i2= ( i+1 ) %numCorners;
         sum+= sqrt ( ( a[i].x-a[i2].x ) * ( a[i].x-a[i2].x ) + ( a[i].y-a[i2].y ) * ( a[i].y-a[i2].y ) ) ;
     }
     return sum;
@@ -748,12 +742,14 @@ void MarkerDetector::findBestCornerInRegion_harris ( const cv::Mat  & grey,vecto
  */
 void MarkerDetector::refineCandidateLines(MarkerDetector::MarkerCandidate& candidate)
 {
+      const Point* points=_buffers->contourFinder.points.data()+candidate.contour.offset;
+      const vector<Point> contour(points,points+candidate.contour.size);
       // search corners on the contour vector
       vector<unsigned int> cornerIndex;
       cornerIndex.resize(4);
-      for(unsigned int j=0; j<candidate.contour.size(); j++) {
+      for(unsigned int j=0; j<contour.size(); j++) {
         for(unsigned int k=0; k<4; k++) {
-          if(candidate.contour[j].x==candidate[k].x && candidate.contour[j].y==candidate[k].y) {
+          if(contour[j].x==candidate.corners[k].x && contour[j].y==candidate.corners[k].y) {
             cornerIndex[k] = j;
           }
         }
@@ -776,9 +772,9 @@ void MarkerDetector::refineCandidateLines(MarkerDetector::MarkerCandidate& candi
       contourLines.resize(4);
       for(unsigned int l=0; l<4; l++) {
         for(int j=(int)cornerIndex[l]; j!=(int)cornerIndex[(l+1)%4]; j+=inc) {
-          if(j==(int)candidate.contour.size() && !inverse) j=0;
-          else if(j==0 && inverse) j=candidate.contour.size()-1;
-          contourLines[l].push_back(candidate.contour[j]);
+          if(j==(int)contour.size() && !inverse) j=0;
+          else if(j==0 && inverse) j=contour.size()-1;
+          contourLines[l].push_back(contour[j]);
           if(j==(int)cornerIndex[(l+1)%4]) break; // this has to be added because of the previous ifs
         }
 
@@ -797,7 +793,7 @@ void MarkerDetector::refineCandidateLines(MarkerDetector::MarkerCandidate& candi
 
       // reassing points
       for(unsigned int j=0; j<4; j++)
-        candidate[j] = crossPoints[j];
+        candidate.corners[j] = crossPoints[j];
 }
 
 

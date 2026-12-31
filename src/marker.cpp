@@ -41,10 +41,6 @@ Marker::Marker()
 {
     id=-1;
     ssize=-1;
-    Rvec.create(3,1,CV_32FC1);
-    Tvec.create(3,1,CV_32FC1);
-    for (int i=0;i<3;i++)
-        Tvec.at<float>(i,0)=Rvec.at<float>(i,0)=-999999;
 }
 /**
  *
@@ -64,10 +60,6 @@ Marker::Marker(const  std::vector<cv::Point2f> &corners,int _id):std::vector<cv:
 {
     id=_id;
     ssize=-1;
-    Rvec.create(3,1,CV_32FC1);
-    Tvec.create(3,1,CV_32FC1);
-    for (int i=0;i<3;i++)
-        Tvec.at<float>(i,0)=Rvec.at<float>(i,0)=-999999;
 }
 
 /**
@@ -76,13 +68,7 @@ Marker::Marker(const  std::vector<cv::Point2f> &corners,int _id):std::vector<cv:
 void Marker::glGetModelViewMatrix(   double modelview_matrix[16])
 {
     //check if paremeters are valid
-    bool invalid=false;
-    for (int i=0;i<3 && !invalid ;i++)
-    {
-        if (Tvec.at<float>(i,0)!=-999999) invalid|=false;
-        if (Rvec.at<float>(i,0)!=-999999) invalid|=false;
-    }
-    if (invalid) return;
+    if (Rvec.empty() || Tvec.empty()) return;
     Mat Rot(3,3,CV_32FC1),Jacob;
     Rodrigues(Rvec, Rot, Jacob);
 
@@ -133,13 +119,7 @@ void Marker::OgreGetPoseParameters(double position[3], double orientation[4])
 {
   
     //check if paremeters are valid
-    bool invalid=false;
-    for (int i=0;i<3 && !invalid ;i++)
-    {
-        if (Tvec.at<float>(i,0)!=-999999) invalid|=false;
-        if (Rvec.at<float>(i,0)!=-999999) invalid|=false;
-    }
-    if (invalid) return;
+    if (Rvec.empty() || Tvec.empty()) return;
     
     // calculate position vector
     position[0] = -Tvec.ptr<float>(0)[0];
